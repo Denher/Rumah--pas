@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>RumahPas — Bandingkan Rumah Kontrakan</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+  html, body { background:#F4F7F1; }
+  .font-display { font-family: 'Fredoka', system-ui, sans-serif; }
+  body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; }
+  @media print {
+    .no-print { display: none !important; }
+    .print-only { display: block !important; }
+    body { background: white !important; }
+    @page { size: landscape; margin: 14mm; }
+  }
+  .print-only { display: none; }
+  ::-webkit-scrollbar { height: 6px; width: 6px; }
+  ::-webkit-scrollbar-thumb { background:#C7D6C1; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo } = React;
+
+// ---------------- Storage helper (bekerja di Claude Artifact maupun saat file dibuka langsung di browser) ----------------
+const storageAPI = {
+  async get(key) {
+    try {
+      if (window.storage && window.storage.get) {
+        const r = await window.storage.get(key);
+        return r ? r.value : null;
+      }
+    } catch (e) {}
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  },
+  async set(key, value) {
+    try {
+      if (window.storage && window.storage.set) {
+        await window.storage.set(key, value);
+        return;
+      }
+    } catch (e) {}
+    try { localStorage.setItem(key, value); } catch (e) {}
+  },
+};
+
+// ---------------- Data dasar ----------------
+const ICON = {
+  mappin: "📍", home: "🏠", bed: "🛏️", building: "🏢", shield: "🛡️",
+  droplet: "💧", cloud: "☔", landmark: "🕌", cart: "🛒", wallet: "💰",
+  star: "⭐", bolt: "⚡",
+};
+
+const DEFAULT_CRITERIA = [
+  { id: "jarak", name: "Jarak ke tempat kerja", icon: "mappin", weight: 4, active: true, hint: "Makin dekat, makin bagus nilainya" },
+  { id: "luas", name: "Luas rumah", icon: "home", weight: 4, active: true, hint: "Makin luas & lega, makin bagus" },
+  { id: "kamar", name: "Jumlah kamar", icon: "bed", weight: 3, active: true, hint: "Sesuai kebutuhan keluarga" },
+  { id: "bangunan", name: "Kondisi bangunan", icon: "building", weight: 3, active: true, hint: "Makin baru & terawat, makin bagus" },
+  { id: "keamanan", name: "Keamanan (one gate/satpam)", icon: "shield", weight: 4, active: true, hint: "Rasa aman lingkungan" },
+  { id: "air", name: "Kualitas air", icon: "droplet", weight: 3, active: true, hint: "Bersih, jernih, tidak berbau" },
+  { id: "banjir", name: "Bebas banjir", icon: "cloud", weight: 5, active: true, hint: "Makin jarang banjir, makin bagus" },
+  { id: "ibadah", name: "Dekat tempat ibadah", icon: "landmark", weight: 2, active: true, hint: "Jarak ke masjid/gereja/dll" },
+  { id: "pasar", name: "Dekat pasar/lokasi strategis", icon: "cart", weight: 3, active: true, hint: "Akses belanja & transportasi" },
+  { id: "harga", name: "Harga sewa (sesuai budget)", icon: "wallet", weight: 4, active: true, hint: "Makin sesuai budget, makin bagus" },
+  { id: "utilitas", name: "Biaya IPL & utilitas terjangkau", icon: "bolt", weight: 3, active: true, hint: "Listrik, air, gas — makin murah & lancar makin bagus" },
+];
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const TABS = [
+  { key: "kriteria", label: "Kriteria", icon: "⚖️" },
+  { key: "rumah", label: "Rumah", icon: "🏠" },
+  { key: "bandingkan", label: "Bandingkan", icon: "🏆" },
+];
+
+const RADAR_COLORS = ["#2E7D4F", "#D9A441", "#8B5E3C", "#6E8B5E", "#A9714F", "#557153"];
+
+function waLink(phone) {
+  if (!phone) return "";
+  let p = phone.replace(/[^0-9+]/g, "");
+  if (p.startsWith("+62")) p = p.slice(1);
+  else if (p.startsWith("0")) p = "62" + p.slice(1);
+  else if (!p.startsWith("62")) p = "62" + p;
+  return `https://wa.me/${p}`;
+}
+
+function compressImage(file, maxW = 900, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        let w = img.width, h = img.height;
+        if (w > maxW) { h = Math.round((h * maxW) / w); w = maxW; }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function StarPicker({ value, onChange, size = 22, ariaLabel }) {
+  return (
+    <div className="flex gap-1" role="radiogroup" aria-label={ariaLabel}>
+      {[1, 2, 3, 4, 5].map((n) => (
+        <button
+          key={n}
+          type="button"
+          onClick={() => onChange(n)}
+          aria-label={`${n} dari 5`}
+          className="focus:outline-none leading-none"
+          style={{ fontSize: size, filter: n <= value ? "none" : "grayscale(1) opacity(0.35)" }}
+        >
+          ⭐
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function EmptyState({ icon, title, desc, actionLabel, onAction }) {
+  return (
+    <div className="flex flex-col items-center text-center gap-3 py-14 px-6">
+      <div className="w-16 h-16 rounded-2xl bg-[#E9F1E4] flex items-center justify-center text-3xl">
+        {icon}
+      </div>
+      <p className="font-semibold text-[#223A2A] text-base">{title}</p>
+      <p className="text-sm text-[#5F7568] max-w-xs">{desc}</p>
+      {actionLabel && (
+        <button
+          onClick={onAction}
+          className="mt-2 px-5 py-2.5 rounded-full bg-[#2E7D4F] text-white text-sm font-semibold shadow-sm active:scale-95 transition"
+        >
+          {actionLabel}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab] = useState("kriteria");
+  const [criteria, setCriteria] = useState(DEFAULT_CRITERIA);
+  const [houses, setHouses] = useState([]);
+  const [photos, setPhotos] = useState({}); // { houseId: [dataUrl, ...] }
+  const [loaded, setLoaded] = useState(false);
+  const [showAddCriteria, setShowAddCriteria] = useState(false);
+  const [editingHouse, setEditingHouse] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [expandedHouse, setExpandedHouse] = useState(null);
+
+  useEffect(() => {
+    (async () => {
+      try { const c = await storageAPI.get("rumahpas:criteria"); if (c) setCriteria(JSON.parse(c)); } catch (e) {}
+      try { const h = await storageAPI.get("rumahpas:houses"); if (h) setHouses(JSON.parse(h)); } catch (e) {}
+      try { const p = await storageAPI.get("rumahpas:photos"); if (p) setPhotos(JSON.parse(p)); } catch (e) {}
+      setLoaded(true);
+    })();
+  }, []);
+
+  useEffect(() => { if (loaded) storageAPI.set("rumahpas:criteria", JSON.stringify(criteria)); }, [criteria, loaded]);
+  useEffect(() => { if (loaded) storageAPI.set("rumahpas:houses", JSON.stringify(houses)); }, [houses, loaded]);
+  useEffect(() => { if (loaded) storageAPI.set("rumahpas:photos", JSON.stringify(photos)); }, [photos, loaded]);
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2200); };
+
+  const activeCriteria = useMemo(() => criteria.filter((c) => c.active), [criteria]);
+  const totalWeight = useMemo(() => activeCriteria.reduce((s, c) => s + c.weight, 0) || 1, [activeCriteria]);
+
+  const scored = useMemo(() => {
+    return houses
+      .map((h) => {
+        let sum = 0;
+        activeCriteria.forEach((c) => { sum += (h.ratings?.[c.id] ?? 3) * c.weight; });
+        const score = (sum / (totalWeight * 5)) * 100;
+        return { ...h, score: Math.round(score * 10) / 10, photos: photos[h.id] || [] };
+      })
+      .sort((a, b) => b.score - a.score);
+  }, [houses, activeCriteria, totalWeight, photos]);
+
+  const updateCriteria = (id, patch) => setCriteria((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  const removeCriteria = (id) => {
+    setCriteria((prev) => prev.filter((c) => c.id !== id));
+    setHouses((prev) => prev.map((h) => { const r = { ...h.ratings }; delete r[id]; return { ...h, ratings: r }; }));
+  };
+  const addCustomCriteria = (name) => {
+    if (!name.trim()) return;
+    setCriteria((prev) => [...prev, { id: uid(), name: name.trim(), icon: "star", weight: 3, active: true, hint: "Kriteria tambahan kamu" }]);
+    setShowAddCriteria(false);
+    showToast("Kriteria ditambahkan ✓");
+  };
+
+  const saveHouse = (house, housePhotos) => {
+    setHouses((prev) => {
+      const exists = prev.some((h) => h.id === house.id);
+      return exists ? prev.map((h) => (h.id === house.id ? house : h)) : [...prev, house];
+    });
+    setPhotos((prev) => ({ ...prev, [house.id]: housePhotos }));
+    setEditingHouse(null);
+    showToast("Rumah tersimpan ✓");
+  };
+  const removeHouse = (id) => {
+    setHouses((prev) => prev.filter((h) => h.id !== id));
+    setPhotos((prev) => { const p = { ...prev }; delete p[id]; return p; });
+    showToast("Rumah dihapus");
+  };
+
+  const exportExcel = () => {
+    const wb = XLSX.utils.book_new();
+    const ringkasan = scored.map((h, i) => ({
+      Peringkat: i + 1, "Nama Rumah": h.name, Alamat: h.address || "-", "Skor Akhir (dari 100)": h.score,
+    }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(ringkasan), "Ringkasan");
+
+    const detailRows = scored.map((h) => {
+      const row = { "Nama Rumah": h.name };
+      activeCriteria.forEach((c) => { row[`${c.name} (bobot ${c.weight})`] = h.ratings?.[c.id] ?? 3; });
+      row["Skor Akhir"] = h.score;
+      row["Kontak"] = h.contactName || "-";
+      row["No. Telepon/WA"] = h.contactPhone || "-";
+      row["Biaya IPL"] = h.ipl || "-";
+      row["Listrik"] = h.listrik || "-";
+      row["Sumber Air"] = h.sumberAir || "-";
+      row["Gas"] = h.gas || "-";
+      row["Catatan Fasilitas Sekitar"] = h.notes || "-";
+      return row;
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detailRows), "Detail Penilaian");
+    XLSX.writeFile(wb, "Perbandingan-Rumah-Kontrakan.xlsx");
+    showToast("File Excel diunduh ✓");
+  };
+
+  const exportPDF = () => window.print();
+
+  return (
+    <div className="min-h-screen bg-[#F4F7F1] text-[#223A2A]">
+      <div className="no-print sticky top-0 z-20 bg-[#F4F7F1]/95 backdrop-blur border-b border-[#D7E4D1] px-5 pt-5 pb-3">
+        <div className="flex items-center gap-2.5 max-w-md mx-auto">
+          <div className="w-10 h-10 rounded-xl bg-[#2E7D4F] flex items-center justify-center shrink-0 text-lg">🏠</div>
+          <div>
+            <h1 className="font-display font-bold text-xl leading-none text-[#223A2A]">RumahPas</h1>
+            <p className="text-[11px] text-[#8FA089] mt-1">Bandingkan rumah kontrakan sesuai kebutuhanmu</p>
+          </div>
+        </div>
+      </div>
+
+      <div className="no-print pb-28 px-5 pt-4 max-w-md mx-auto">
+        {tab === "kriteria" && (
+          <KriteriaTab criteria={criteria} updateCriteria={updateCriteria} removeCriteria={removeCriteria} onAddClick={() => setShowAddCriteria(true)} />
+        )}
+        {tab === "rumah" && (
+          <RumahTab houses={houses} photos={photos} activeCriteria={activeCriteria} onAdd={() => setEditingHouse("new")} onEdit={(h) => setEditingHouse(h)} onRemove={removeHouse} />
+        )}
+        {tab === "bandingkan" && (
+          <BandingkanTab scored={scored} activeCriteria={activeCriteria} expandedHouse={expandedHouse} setExpandedHouse={setExpandedHouse} onExportExcel={exportExcel} onExportPDF={exportPDF} onGoRumah={() => setTab("rumah")} />
+        )}
+      </div>
+
+      <div className="no-print fixed bottom-0 left-0 right-0 bg-white border-t border-[#D7E4D1] px-4 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] z-20">
+        <div className="max-w-md mx-auto flex justify-around">
+          {TABS.map((t) => {
+            const active = tab === t.key;
+            return (
+              <button key={t.key} onClick={() => setTab(t.key)} className="flex flex-col items-center gap-1 px-4 py-1.5 rounded-xl transition">
+                <span style={{ fontSize: 20, filter: active ? "none" : "grayscale(1) opacity(0.5)" }}>{t.icon}</span>
+                <span className={`text-[11px] font-semibold ${active ? "text-[#2E7D4F]" : "text-[#6E8568]"}`}>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {showAddCriteria && <AddCriteriaModal onClose={() => setShowAddCriteria(false)} onSave={addCustomCriteria} />}
+      {editingHouse && (
+        <HouseFormModal
+          house={editingHouse === "new" ? null : editingHouse}
+          housePhotos={editingHouse === "new" ? [] : (photos[editingHouse.id] || [])}
+          activeCriteria={activeCriteria}
+          onClose={() => setEditingHouse(null)}
+          onSave={saveHouse}
+        />
+      )}
+
+      {toast && (
+        <div className="no-print fixed bottom-24 left-1/2 -translate-x-1/2 bg-[#223A2A] text-white text-sm font-medium px-4 py-2.5 rounded-full shadow-lg z-30">
+          {toast}
+        </div>
+      )}
+
+      <PrintSheet scored={scored} activeCriteria={activeCriteria} />
+    </div>
+  );
+}
+
+// ================= KRITERIA TAB =================
+function KriteriaTab({ criteria, updateCriteria, removeCriteria, onAddClick }) {
+  const weightLabel = (w) => ["", "Tidak penting", "Kurang penting", "Cukup penting", "Penting", "Sangat penting"][w];
+  return (
+    <div className="space-y-4">
+      <div className="bg-[#E9F1E4] rounded-2xl p-4 flex gap-3">
+        <span className="text-lg">ℹ️</span>
+        <p className="text-[13px] text-[#4A5A4C] leading-snug">
+          Tentukan seberapa <b>penting</b> tiap kriteria buat kamu. Nanti nilai rumah dihitung otomatis pakai bobot ini — kamu nggak perlu hitung manual.
+        </p>
+      </div>
+      <div className="space-y-3">
+        {criteria.map((c) => (
+          <div key={c.id} className={`bg-white rounded-2xl p-4 shadow-sm border ${c.active ? "border-[#D7E4D1]" : "border-transparent opacity-50"}`}>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#F4F7F1] flex items-center justify-center shrink-0 mt-0.5 text-base">{ICON[c.icon] || "⭐"}</div>
+                <div className="min-w-0">
+                  <p className="font-semibold text-sm text-[#223A2A] truncate">{c.name}</p>
+                  <p className="text-[11px] text-[#8FA089] mt-0.5">{c.hint}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button onClick={() => updateCriteria(c.id, { active: !c.active })} className={`w-10 h-6 rounded-full relative transition ${c.active ? "bg-[#2E7D4F]" : "bg-[#CBD6C4]"}`}>
+                  <span className="absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition" style={{ left: c.active ? "18px" : "2px" }} />
+                </button>
+                <button onClick={() => removeCriteria(c.id)} className="text-[#B5574A] p-1">🗑️</button>
+              </div>
+            </div>
+            {c.active && (
+              <div className="mt-3 flex items-center justify-between pl-12">
+                <StarPicker value={c.weight} onChange={(v) => updateCriteria(c.id, { weight: v })} size={19} ariaLabel={`Pentingnya ${c.name}`} />
+                <span className="text-[11px] font-semibold text-[#8FA089]">{weightLabel(c.weight)}</span>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <button onClick={onAddClick} className="w-full flex items-center justify-center gap-2 py-3.5 rounded-2xl border-2 border-dashed border-[#6FA36B] text-[#1F5233] font-bold text-sm active:bg-[#E9F1E4] transition">
+        ➕ Tambah kriteria sendiri
+      </button>
+    </div>
+  );
+}
+
+function AddCriteriaModal({ onClose, onSave }) {
+  const [name, setName] = useState("");
+  return (
+    <div className="fixed inset-0 bg-black/40 z-40 flex items-end justify-center" onClick={onClose}>
+      <div className="bg-white w-full max-w-md rounded-t-3xl p-5 pb-8" onClick={(e) => e.stopPropagation()}>
+        <div className="w-10 h-1 bg-[#D7E4D1] rounded-full mx-auto mb-4" />
+        <h3 className="font-display font-semibold text-lg mb-3">Kriteria baru</h3>
+        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Contoh: Dekat sekolah anak"
+          className="w-full border border-[#D7E4D1] rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+        <button onClick={() => onSave(name)} className="w-full mt-4 py-3 rounded-xl bg-[#2E7D4F] text-white font-semibold text-sm">Simpan kriteria</button>
+      </div>
+    </div>
+  );
+}
+
+// ================= RUMAH TAB =================
+function RumahTab({ houses, photos, activeCriteria, onAdd, onEdit, onRemove }) {
+  if (houses.length === 0) {
+    return <EmptyState icon="🏠" title="Belum ada rumah yang dibandingkan" desc="Tambahkan calon rumah kontrakan satu per satu, lalu beri nilai untuk tiap kriteria." actionLabel="Tambah rumah pertama" onAction={onAdd} />;
+  }
+  return (
+    <div className="space-y-3">
+      {houses.map((h) => {
+        const hp = photos[h.id] || [];
+        return (
+          <div key={h.id} className="bg-white rounded-2xl p-4 shadow-sm border border-[#D7E4D1]">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-sm truncate">{h.name}</p>
+                {h.address && <p className="text-[12px] text-[#8FA089] flex items-center gap-1 mt-0.5 truncate">📍 {h.address}</p>}
+              </div>
+              <div className="flex gap-1 shrink-0">
+                <button onClick={() => onEdit(h)} className="p-2 rounded-lg bg-[#DCEBDF] text-[#1F5233] active:bg-[#C9DFCD]">✏️</button>
+                <button onClick={() => onRemove(h.id)} className="p-2 rounded-lg bg-[#F9E1DC] text-[#9A3F33] active:bg-[#F3CFC7]">🗑️</button>
+              </div>
+            </div>
+
+            {hp.length > 0 && (
+              <div className="flex gap-2 mt-2.5 overflow-x-auto">
+                {hp.map((src, i) => (
+                  <img key={i} src={src} className="w-16 h-16 rounded-lg object-cover shrink-0 border border-[#D7E4D1]" />
+                ))}
+              </div>
+            )}
+
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {h.contactName && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">📞 {h.contactName}</span>}
+              {h.ipl && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">IPL: {h.ipl}</span>}
+              {h.sumberAir && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">Air: {h.sumberAir}</span>}
+              {h.gas && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">Gas: {h.gas}</span>}
+            </div>
+
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {activeCriteria.slice(0, 4).map((c) => (
+                <span key={c.id} className="text-[10px] bg-[#E9F1E4] text-[#4A5A4C] px-2 py-1 rounded-full font-medium">
+                  {c.name.split(" ")[0]}: {h.ratings?.[c.id] ?? 3}/5
+                </span>
+              ))}
+              {activeCriteria.length > 4 && <span className="text-[10px] text-[#6E8568] px-1 py-1">+{activeCriteria.length - 4} lainnya</span>}
+            </div>
+          </div>
+        );
+      })}
+      <button onClick={onAdd} className="w-full flex items-center justify-center gap-2 py-3.5 rounded-2xl border-2 border-dashed border-[#6FA36B] text-[#1F5233] font-bold text-sm active:bg-[#E9F1E4] transition">
+        ➕ Tambah rumah lain
+      </button>
+    </div>
+  );
+}
+
+function HouseFormModal({ house, housePhotos, activeCriteria, onClose, onSave }) {
+  const [name, setName] = useState(house?.name || "");
+  const [address, setAddress] = useState(house?.address || "");
+  const [notes, setNotes] = useState(house?.notes || "");
+  const [contactName, setContactName] = useState(house?.contactName || "");
+  const [contactPhone, setContactPhone] = useState(house?.contactPhone || "");
+  const [ipl, setIpl] = useState(house?.ipl || "");
+  const [listrik, setListrik] = useState(house?.listrik || "");
+  const [sumberAir, setSumberAir] = useState(house?.sumberAir || "PDAM");
+  const [gas, setGas] = useState(house?.gas || "Prabayar (tabung/gas melon)");
+  const [imgs, setImgs] = useState(housePhotos || []);
+  const [uploading, setUploading] = useState(false);
+  const [ratings, setRatings] = useState(() => {
+    const base = {};
+    activeCriteria.forEach((c) => (base[c.id] = house?.ratings?.[c.id] ?? 3));
+    return base;
+  });
+
+  const handleFiles = async (e) => {
+    const files = Array.from(e.target.files || []).slice(0, 3 - imgs.length);
+    if (files.length === 0) return;
+    setUploading(true);
+    try {
+      const compressed = await Promise.all(files.map((f) => compressImage(f)));
+      setImgs((prev) => [...prev, ...compressed].slice(0, 3));
+    } catch (err) {}
+    setUploading(false);
+    e.target.value = "";
+  };
+
+  const handleSave = () => {
+    if (!name.trim()) return;
+    onSave(
+      { id: house?.id || uid(), name: name.trim(), address: address.trim(), notes: notes.trim(),
+        contactName: contactName.trim(), contactPhone: contactPhone.trim(),
+        ipl: ipl.trim(), listrik: listrik.trim(), sumberAir, gas, ratings },
+      imgs
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/40 z-40 flex justify-center overflow-y-auto">
+      <div className="bg-[#F4F7F1] w-full max-w-md min-h-full">
+        <div className="sticky top-0 bg-[#F4F7F1] flex items-center justify-between px-5 py-4 border-b border-[#D7E4D1] z-10">
+          <button onClick={onClose}>✕</button>
+          <h3 className="font-display font-semibold text-base">{house ? "Ubah rumah" : "Rumah baru"}</h3>
+          <div className="w-5" />
+        </div>
+
+        <div className="p-5 space-y-4 pb-8">
+          <div>
+            <label className="text-[12px] font-semibold text-[#5F7568]">Nama/label rumah</label>
+            <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Contoh: Rumah Jl. Kenanga No.3"
+              className="w-full mt-1 border border-[#D7E4D1] rounded-xl px-4 py-3 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+          </div>
+          <div>
+            <label className="text-[12px] font-semibold text-[#5F7568]">Alamat (opsional)</label>
+            <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Alamat lengkap sesuai Google Maps"
+              className="w-full mt-1 border border-[#D7E4D1] rounded-xl px-4 py-3 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+          </div>
+
+          {/* FOTO */}
+          <div>
+            <label className="text-[12px] font-semibold text-[#5F7568] flex items-center gap-1.5">📷 Foto rumah (maks 3)</label>
+            <div className="flex gap-2 mt-2 flex-wrap">
+              {imgs.map((src, i) => (
+                <div key={i} className="relative">
+                  <img src={src} className="w-20 h-20 rounded-xl object-cover border border-[#D7E4D1]" />
+                  <button onClick={() => setImgs((prev) => prev.filter((_, idx) => idx !== i))}
+                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[#B5574A] text-white text-[11px] flex items-center justify-center shadow">✕</button>
+                </div>
+              ))}
+              {imgs.length < 3 && (
+                <label className="w-20 h-20 rounded-xl border-2 border-dashed border-[#A9C1A0] flex items-center justify-center text-2xl text-[#8FA089] cursor-pointer bg-white">
+                  {uploading ? "…" : "+"}
+                  <input type="file" accept="image/*" multiple capture="environment" className="hidden" onChange={handleFiles} />
+                </label>
+              )}
+            </div>
+            <p className="text-[11px] text-[#6E8568] mt-1.5">Foto dipakai untuk membandingkan tampilan rumah secara visual di tab Bandingkan.</p>
+          </div>
+
+          {/* KONTAK */}
+          <div className="bg-white rounded-xl p-4 space-y-2.5">
+            <p className="text-[12px] font-semibold text-[#5F7568] flex items-center gap-1.5">📞 Kontak yang bisa dihubungi</p>
+            <input value={contactName} onChange={(e) => setContactName(e.target.value)} placeholder="Nama pemilik/agen"
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+            <input value={contactPhone} onChange={(e) => setContactPhone(e.target.value)} placeholder="No. HP/WhatsApp, contoh: 081234567890" inputMode="tel"
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+          </div>
+
+          {/* UTILITAS */}
+          <div className="bg-white rounded-xl p-4 space-y-2.5">
+            <p className="text-[12px] font-semibold text-[#5F7568] flex items-center gap-1.5">⚡ Info biaya & fasilitas utilitas</p>
+            <input value={ipl} onChange={(e) => setIpl(e.target.value)} placeholder="Biaya IPL/kebersihan, contoh: Rp150.000/bulan"
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+            <input value={listrik} onChange={(e) => setListrik(e.target.value)} placeholder="Listrik, contoh: Token 1300 VA"
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]" />
+            <select value={sumberAir} onChange={(e) => setSumberAir(e.target.value)}
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]">
+              <option>PDAM</option><option>Sumur</option><option>PDAM & Sumur</option><option>Lainnya</option>
+            </select>
+            <select value={gas} onChange={(e) => setGas(e.target.value)}
+              className="w-full border border-[#D7E4D1] rounded-xl px-4 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E7D4F]">
+              <option>Prabayar (tabung/gas melon)</option><option>Pascabayar (pipa gas kota)</option><option>Belum tersedia</option><option>Lainnya</option>
+            </select>
+          </div>
+
+          <div className="pt-1">
+            <p className="text-[12px] font-semibold text-[#5F7568] mb-2">Beri nilai untuk tiap kriteria (1 = kurang, 5 = sangat baik)</p>
+            <div className="space-y-2.5">
+              {activeCriteria.map((c) => (
+                <div key={c.id} className="bg-white rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="text-sm shrink-0">{ICON[c.icon] || "⭐"}</span>
+                    <span className="text-[13px] font-medium truncate">{c.name}</span>
+                  </div>
+                  <StarPicker value={ratings[c.id]} onChange={(v) => setRatings((r) => ({ ...r, [c.id]: v }))} size={17} ariaLabel={c.name} />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="text-[12px] font-semibold text-[#5F7568] flex items-center gap-1.5">📝 Catatan fasilitas sekitar (RS, sekolah, pasar, dll)</label>
+            <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={3}
+              placeholder="Cek di Google Maps lalu catat di sini, contoh: RS Bunda 800m, SD Negeri 300m, Pasar Minggu 1.2km"
+              className="w-full mt-1 border border-[#D7E4D1] rounded-xl px-4 py-3 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E7D4F] resize-none" />
+            <p className="text-[11px] text-[#6E8568] mt-1.5">Tips: minta bantuan asisten AI di chat untuk carikan fasilitas terdekat dari alamat ini, lalu tempel hasilnya di sini.</p>
+          </div>
+        </div>
+
+        <div className="sticky bottom-0 bg-[#F4F7F1] p-5 border-t border-[#D7E4D1]">
+          <button onClick={handleSave} disabled={!name.trim()} className="w-full py-3.5 rounded-2xl bg-[#2E7D4F] text-white font-semibold text-sm disabled:opacity-40">
+            Simpan rumah
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ================= BANDINGKAN TAB =================
+function BandingkanTab({ scored, activeCriteria, expandedHouse, setExpandedHouse, onExportExcel, onExportPDF, onGoRumah }) {
+  if (scored.length === 0) {
+    return <EmptyState icon="🏆" title="Belum ada yang bisa dibandingkan" desc="Tambahkan minimal 2 calon rumah dulu di tab Rumah supaya hasilnya bisa dibandingkan di sini." actionLabel="Ke tab Rumah" onAction={onGoRumah} />;
+  }
+  const medals = ["🥇", "🥈", "🥉"];
+  const hasPhotos = scored.some((h) => h.photos && h.photos.length > 0);
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <p className="font-display font-semibold text-lg">Hasil perbandingan</p>
+        <p className="text-[12px] text-[#8FA089]">Berdasarkan bobot kepentingan yang kamu atur</p>
+      </div>
+
+      {hasPhotos && (
+        <div className="bg-white rounded-2xl p-4 shadow-sm border border-[#D7E4D1]">
+          <p className="font-semibold text-sm mb-3">📷 Bandingkan tampilan rumah</p>
+          <div className="flex gap-3 overflow-x-auto pb-1">
+            {scored.map((h) => (
+              <div key={h.id} className="shrink-0 w-28 text-center">
+                {h.photos && h.photos[0] ? (
+                  <img src={h.photos[0]} className="w-28 h-28 rounded-xl object-cover border border-[#D7E4D1]" />
+                ) : (
+                  <div className="w-28 h-28 rounded-xl bg-[#F4F7F1] border border-dashed border-[#A9C1A0] flex items-center justify-center text-2xl text-[#BBA890]">🏠</div>
+                )}
+                <p className="text-[11px] font-medium mt-1.5 truncate">{h.name}</p>
+                <p className="text-[10px] text-[#8FA089]">{h.score} poin</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-3">
+        {scored.map((h, i) => {
+          const isOpen = expandedHouse === h.id;
+          return (
+            <div key={h.id} className={`bg-white rounded-2xl shadow-sm border overflow-hidden ${i === 0 ? "border-[#D9A441]" : "border-[#D7E4D1]"}`}>
+              <button className="w-full flex items-center gap-3 p-4 text-left" onClick={() => setExpandedHouse(isOpen ? null : h.id)}>
+                <span className="text-xl w-7 text-center shrink-0">{medals[i] || i + 1}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-sm truncate">{h.name}</p>
+                  <div className="h-2 bg-[#E3EDDF] rounded-full mt-1.5 overflow-hidden">
+                    <div className="h-full rounded-full bg-[#2E7D4F]" style={{ width: `${h.score}%` }} />
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="font-display font-bold text-lg leading-none text-[#2E7D4F]">{h.score}</p>
+                  <p className="text-[10px] text-[#6E8568]">dari 100</p>
+                </div>
+                <span className={`transition shrink-0 text-[#6E8568] ${isOpen ? "rotate-90" : ""}`} style={{ display: "inline-block" }}>›</span>
+              </button>
+
+              {isOpen && (
+                <div className="px-4 pb-4 space-y-2 border-t border-[#E3EDDF] pt-3">
+                  {h.photos && h.photos.length > 0 && (
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      {h.photos.map((src, idx) => <img key={idx} src={src} className="w-16 h-16 rounded-lg object-cover shrink-0 border border-[#D7E4D1]" />)}
+                    </div>
+                  )}
+                  {activeCriteria.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between text-[12px]">
+                      <span className="flex items-center gap-1.5 text-[#5F7568]">{ICON[c.icon] || "⭐"} {c.name}</span>
+                      <span className="font-semibold">{h.ratings?.[c.id] ?? 3}/5</span>
+                    </div>
+                  ))}
+                  {(h.ipl || h.listrik || h.sumberAir || h.gas) && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {h.ipl && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">IPL: {h.ipl}</span>}
+                      {h.listrik && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">Listrik: {h.listrik}</span>}
+                      {h.sumberAir && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">Air: {h.sumberAir}</span>}
+                      {h.gas && <span className="text-[10px] bg-[#DCEBDF] text-[#1F5233] px-2 py-1 rounded-full font-semibold">Gas: {h.gas}</span>}
+                    </div>
+                  )}
+                  {h.contactName && (
+                    <div className="flex items-center justify-between bg-[#F4F7F1] rounded-lg p-2.5 mt-1">
+                      <span className="text-[12px] font-medium">📞 {h.contactName} {h.contactPhone ? `— ${h.contactPhone}` : ""}</span>
+                      {h.contactPhone && (
+                        <div className="flex gap-1.5 shrink-0">
+                          <a href={`tel:${h.contactPhone}`} className="text-[11px] font-semibold bg-[#2E7D4F] text-white px-2.5 py-1 rounded-full">Telepon</a>
+                          <a href={waLink(h.contactPhone)} target="_blank" rel="noreferrer" className="text-[11px] font-semibold bg-[#D9A441] text-white px-2.5 py-1 rounded-full">WA</a>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {h.notes && <div className="mt-2 bg-[#F4F7F1] rounded-lg p-2.5 text-[11px] text-[#5F7568]">📝 {h.notes}</div>}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="bg-white rounded-2xl p-4 shadow-sm border border-[#D7E4D1]">
+        <p className="font-semibold text-sm mb-3">Simpan hasil perbandingan</p>
+        <div className="grid grid-cols-2 gap-3">
+          <button onClick={onExportExcel} className="flex flex-col items-center gap-1.5 py-3.5 rounded-xl bg-[#F1E9D9] text-[#8A6B3B] font-semibold text-xs active:scale-95 transition">
+            📊 Excel (.xlsx)
+          </button>
+          <button onClick={onExportPDF} className="flex flex-col items-center gap-1.5 py-3.5 rounded-xl bg-[#FBEFDD] text-[#8A5A16] font-semibold text-xs active:scale-95 transition">
+            ⬇️ Cetak / PDF
+          </button>
+        </div>
+        <p className="text-[10.5px] text-[#6E8568] mt-2.5 text-center">Tombol "Cetak / PDF" membuka dialog cetak HP kamu — pilih "Simpan sebagai PDF".</p>
+      </div>
+    </div>
+  );
+}
+
+// ================= PRINT SHEET =================
+function PrintSheet({ scored, activeCriteria }) {
+  const th = { border: "1px solid #ccc", padding: "6px 8px", background: "#f3f3f3", textAlign: "left" };
+  const td = { border: "1px solid #ddd", padding: "6px 8px" };
+  return (
+    <div className="print-only p-8" style={{ fontFamily: "sans-serif" }}>
+      <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 2 }}>Perbandingan Rumah Kontrakan</h1>
+      <p style={{ fontSize: 11, color: "#666", marginBottom: 16 }}>Dibuat dengan RumahPas — {new Date().toLocaleDateString("id-ID")}</p>
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 10.5 }}>
+        <thead>
+          <tr>
+            <th style={th}>#</th><th style={th}>Nama Rumah</th><th style={th}>Alamat</th>
+            {activeCriteria.map((c) => <th key={c.id} style={th}>{c.name}</th>)}
+            <th style={th}>IPL</th><th style={th}>Listrik</th><th style={th}>Air</th><th style={th}>Gas</th><th style={th}>Kontak</th><th style={th}>Skor</th>
+          </tr>
+        </thead>
+        <tbody>
+          {scored.map((h, i) => (
+            <tr key={h.id}>
+              <td style={td}>{i + 1}</td><td style={td}>{h.name}</td><td style={td}>{h.address || "-"}</td>
+              {activeCriteria.map((c) => <td key={c.id} style={td}>{h.ratings?.[c.id] ?? 3}/5</td>)}
+              <td style={td}>{h.ipl || "-"}</td><td style={td}>{h.listrik || "-"}</td><td style={td}>{h.sumberAir || "-"}</td>
+              <td style={td}>{h.gas || "-"}</td>
+              <td style={td}>{h.contactName || "-"}{h.contactPhone ? ` (${h.contactPhone})` : ""}</td>
+              <td style={{ ...td, fontWeight: 700 }}>{h.score}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
